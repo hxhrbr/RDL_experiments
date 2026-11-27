@@ -14,7 +14,6 @@ from relbench.modeling.nn import HeteroEncoder, HeteroGraphSAGE, HeteroTemporalE
 
 
 
-
 def partition_edges_by_time_dict(
     edge_index_dict,
     time_dict,
@@ -23,12 +22,14 @@ def partition_edges_by_time_dict(
     period_duration,
 ):
     r"""
-    :param edge_index_dict:
-    :param time_dict:
-    :param start_time:
-    :param end_time:
-    :param period_duration:
-    :return:
+    Partitions edges which have at least one endpoint with a timestamp, by first assigning a timestamp to each edge
+    (a sort of introduction time); the partition part containing the edge is determined from this timestamp.
+
+    edge_index_dict: a dictionary associating each edge type to an edge index, which effectively represents edges of that type
+    time_dict: a dictionary associating to each node type a tensor of timestamps, which represents the timestamps of the nodes
+    start_time:
+    end_time:
+    period_duration:
     """
     number_of_periods = (end_time-start_time+period_duration)//period_duration
     intro_times = {}
@@ -77,7 +78,10 @@ def partition_edges_by_time_dict(
 
 
 
-
+'''
+Given a dictionary of features of all nodes, and a subset of edges, it creates a new representation of the graph by 
+only including nodes wich are touched by some edge in edge_index_dict
+'''
 
 def make_subgraph_for_part(
     x_dict,
@@ -90,7 +94,7 @@ def make_subgraph_for_part(
 ):
     # TODO: think of pruning useless parts of this subgraph (i.e. disconnected from the seed node)
     """
-    Build per-part subgraph tensors (minimal changes from your original code).
+    Build per-part subgraph tensors.
 
     Returns:
         x_sub_dict:           {node_type: Tensor[num_nodes_of_type_node_type_in_part, embedding_dim]}

@@ -1,0 +1,7 @@
+torch
+torch-geometric
+pytorch-frame
+relbench
+pandas
+numpy
+duckdb
