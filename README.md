@@ -1,70 +1,95 @@
-# Temporal and edge-aware GNNs for Relational Deep Learning
+# RDL Experiments
 
-Experiments extending **Relational Deep Learning (RDL)** — which turns a relational database into a heterogeneous temporal graph and trains graph neural networks on it — with two ideas:
+This repository contains experimental extensions of Relational Deep Learning (RDL) [1], evaluated on the RelBench benchmark [2]. It provides three modules.
 
-1. **Treating link tables as edges with features**, instead of as nodes.
-2. **Running message passing in chronological order**, by partitioning a sampled subgraph's edges into time periods.
+**tables_to_edges** constructs the relational graph so that link tables, meaning tables with exactly two foreign keys, are represented as typed edges carrying their own features instead of as nodes. It includes encoders for node and edge features, relative-time encodings for nodes and edges, and a heterogeneous graph attention network that uses edge features. Optionally, each edge receives an effective timestamp, defined as the latest timestamp among the edge and its endpoints, so that temporal neighbour sampling does not access future information.
 
-Built on the RDL framework ([paper](https://arxiv.org/abs/2312.04615)) and evaluated on the **RelBench** benchmark ([paper](https://arxiv.org/abs/2407.20060)). Developed as a university project at ETH Zürich.
+**temporal_chunks** partitions the edges of a sampled subgraph into consecutive time periods, according to the latest timestamp of their endpoints, and performs message passing period by period in chronological order. Edges without a timestamp are included in every period.
 
----
+**parallel_chunks** uses the same partition but processes all periods in a single forward pass by batching the per-period subgraphs as a disjoint union. It returns one embedding per entity and period, which can be passed to a sequence model.
 
-## 1. `tables_to_edges` — link tables as edges
-
-In standard RDL every table becomes a node type and every primary–foreign key link becomes an edge. But many tables exist only to connect two others (e.g. a `results` table linking `drivers` and `races`). Modelling those rows as *nodes* adds an extra hop and hides the fact that they describe a relationship.
-
-This module builds the graph differently:
-
-- **`make_pkey_fkey_graph(..., edge_tables=...)`** — tables listed in `edge_tables` (each with exactly two foreign keys) become **typed edges** that carry their own feature columns, materialised as PyTorch Frame tensor frames. Reverse edges are added so messages flow both ways.
-- **`effective_time`** — optionally assigns each edge the latest timestamp among the edge and its endpoints. This works around PyG `NeighborLoader`'s lack of temporal filtering when both nodes and edges carry timestamps, so sampling never leaks future information.
-- **`HeteroEncoder`** — encodes node *and* edge features with per-type PyTorch Frame models.
-- **`HeteroTemporalEncoder`** — relative-time encodings (seed time minus event time) for nodes and edges.
-- **`HeteroGAT`** — heterogeneous graph attention that uses the encoded edge features as attention inputs (`GATConv` with `edge_dim`).
-
-## 2. `temporal_chunks` — message passing in temporal order
-
-Standard RDL passes messages over all edges of the sampled subgraph at once. Here, each edge gets an **introduction time** (the latest timestamp of its endpoints), and edges are partitioned into consecutive periods of fixed length (`partition_edges_by_time_dict`). Edges without any timestamp are included in every period.
-
-The GNN then processes the periods **sequentially**: at each step it runs only on the nodes touched by that period's edges and adds the result back into the node states. Information therefore propagates in the order events actually happened. `forward_dst_readout` provides an ID-aware variant for link-level readouts.
-
-## 3. `parallel_chunks` — all periods in parallel
-
-The same time partitioning, but all periods are processed **at once**: each period's subgraph is built (`make_subgraph_for_part`), the subgraphs are packed into one disjoint batch with PyG `Batch`, and a single GNN pass covers them all. `max_parts_in_parallel` caps memory use.
-
-The output is a **sequence of embeddings per entity**, shaped `[seeds, channels, periods]` — one representation per time period, ready for a downstream sequence model. `utils.py` contains helpers for building labels for the RelBench `rel-f1` driver tasks.
-
----
-
-## Experiments
-
-Experiments were run on RelBench tasks and tracked with Weights & Biases, including hyperparameter sweeps on A100 GPUs.
-
-## Repository structure
-
-```
-tables_to_edges/
-    modeling/graph.py    # graph construction with link tables as edges
-    modeling/nn.py       # node+edge encoders, temporal encoder, HeteroGAT
-temporal_chunks/
-    temporal_chunks_model.py   # sequential per-period message passing
-parallel_chunks/
-    parallel_chunks_model.py   # batched per-period message passing
-    utils.py                   # rel-f1 label helpers
-```
-
-## Usage
-
-| Notebook | Try on Colab | Description |
-|----------|--------------|-------------|
-| temporal_chunks_WBtesting.ipynb | [<img align="center" src="https://colab.research.google.com/assets/colab-badge.svg" />](https://colab.research.google.com/drive/1phyYCYzlIKnllYvH8LftxRMXNo5a9pPu?usp=sharing) | `temporal_chunks` with a W&B hyperparameter sweep |
-| parallel_chunks_1.ipynb | [<img align="center" src="https://colab.research.google.com/assets/colab-badge.svg" />](https://colab.research.google.com/drive/1n2wpBYTCEGXw-UA8X-BaDsy6XGNYlARz?usp=sharing) | Example usage of `parallel_chunks` |
-
-To run locally:
+## Installation
 
 ```bash
+git clone https://github.com/hxhrbr/RDL_experiments.git
+cd RDL_experiments
 pip install -r requirements.txt
 ```
 
-## Acknowledgements
+PyTorch Geometric may require wheels that match the installed PyTorch and CUDA versions; see its installation guide.
 
-Builds on [RelBench](https://github.com/snap-stanford/relbench) and the RDL reference models. Several modules (`HeteroEncoder`, `HeteroTemporalEncoder`, graph construction) are adapted from RelBench's `relbench.modeling` and extended to support edge features and temporal partitioning.
+## Usage
+
+The repository root must be on the Python path. Datasets and tasks are loaded through RelBench.
+
+### Graph with link tables as edges
+
+```python
+from relbench.datasets import get_dataset
+from relbench.modeling.utils import get_stype_proposal
+from tables_to_edges.modeling.graph import make_pkey_fkey_graph
+
+db = get_dataset("rel-f1", download=True).get_db()
+col_to_stype_dict = get_stype_proposal(db)
+
+data, node_col_stats, edge_col_stats = make_pkey_fkey_graph(
+    db,
+    col_to_stype_dict=col_to_stype_dict,
+    edge_tables={"<link_table>"},  # tables with exactly two foreign keys
+    cache_dir="cache/rel-f1",
+    add_effective_time=True,
+)
+```
+
+If the database contains text columns, pass `text_embedder_cfg` as in the RelBench examples. The returned graph is used with `HeteroEncoder`, `HeteroTemporalEncoder` and `HeteroGAT` from `tables_to_edges.modeling.nn`.
+
+### Temporal models
+
+Both temporal models operate on mini-batches produced by the standard RDL pipeline.
+
+```python
+from relbench.tasks import get_task
+from relbench.modeling.graph import make_pkey_fkey_graph, get_node_train_table_input
+from torch_geometric.loader import NeighborLoader
+from temporal_chunks.temporal_chunks_model import Model
+
+task = get_task("rel-f1", "driver-dnf", download=True)
+data, col_stats_dict = make_pkey_fkey_graph(db, col_to_stype_dict=col_to_stype_dict)
+
+table_input = get_node_train_table_input(table=task.get_table("train"), task=task)
+loader = NeighborLoader(
+    data,
+    num_neighbors=[128, 64],
+    time_attr="time",
+    input_nodes=table_input.nodes,
+    input_time=table_input.time,
+    transform=table_input.transform,
+    batch_size=512,
+)
+
+model = Model(data, col_stats_dict, num_layers=2, channels=128,
+              out_channels=1, aggr="sum", norm="batch_norm")
+
+for batch in loader:
+    pred = model(min_timestamp, max_timestamp, update_period,
+                 batch, task.entity_table)
+```
+
+`min_timestamp` and `max_timestamp` must bound every timestamp in the sampled subgraphs and `update_period` sets the period length, all in Unix seconds.
+
+The model in `parallel_chunks.parallel_chunks_model` has the same interface without `out_channels` and `norm`. It returns a tensor of shape `[num_seeds, channels, num_periods]`, and the optional argument `max_parts_in_parallel` limits how many periods are processed at once.
+
+### Notebooks
+
+| Notebook | Description |
+|---|---|
+| [temporal_chunks_WBtesting.ipynb](https://colab.research.google.com/drive/1phyYCYzlIKnllYvH8LftxRMXNo5a9pPu?usp=sharing) | Training of `temporal_chunks` with a hyperparameter sweep |
+| [parallel_chunks_1.ipynb](https://colab.research.google.com/drive/1n2wpBYTCEGXw-UA8X-BaDsy6XGNYlARz?usp=sharing) | Example usage of `parallel_chunks` |
+
+## References
+
+[1] M. Fey et al. Relational Deep Learning: Graph Representation Learning on Relational Databases. arXiv:2312.04615, 2023.
+
+[2] J. Robinson et al. RelBench: A Benchmark for Deep Learning on Relational Databases. arXiv:2407.20060, 2024.
+
+Parts of the encoder and graph construction code are adapted from RelBench.
